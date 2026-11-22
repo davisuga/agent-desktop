@@ -142,3 +142,100 @@ fn snapshot_reads_only_named_properties_without_bulk_or_unadvertised_reads() {
         "bulk property reads or unadvertised interfaces must never be invoked"
     );
 }
+
+mod huge_containers {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zbus::Connection;
+    use zbus::connection::Builder;
+
+    use crate::tree::{AtspiElement, Field};
+
+    /// A container reporting `count` children, whose `GetChildren` calls are
+    /// counted (it lists one child).
+    struct Container {
+        count: i32,
+        get_children_calls: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Container {
+        fn get_role(&self) -> u32 {
+            crate::tree::vocabulary::role_numbers::TABLE
+        }
+        fn get_interfaces(&self) -> Vec<String> {
+            vec!["org.a11y.atspi.Accessible".into()]
+        }
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            self.count
+        }
+        fn get_children(&self) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+            self.get_children_calls.fetch_add(1, Ordering::SeqCst);
+            vec![(
+                ":1.1".to_owned(),
+                zbus::zvariant::OwnedObjectPath::try_from("/node/0").unwrap(),
+            )]
+        }
+    }
+
+    fn serve(count: i32) -> (Connection, Connection, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (client, server) = zbus::block_on(futures_lite::future::zip(
+            Builder::async_io_unix_stream(near).p2p().build(),
+            Builder::async_io_unix_stream(far)
+                .server(zbus::Guid::generate())
+                .unwrap()
+                .p2p()
+                .serve_at(
+                    "/node",
+                    Container {
+                        count,
+                        get_children_calls: calls.clone(),
+                    },
+                )
+                .unwrap()
+                .build(),
+        ));
+        (client.unwrap(), server.unwrap(), calls)
+    }
+
+    /// A LibreOffice Calc sheet: `GetChildren` would list 17 billion cells.
+    #[test]
+    fn a_sheet_sized_container_reads_as_a_leaf_without_get_children() {
+        let (client, _server, calls) = serve(1_048_576);
+        let node = zbus::block_on(super::super::read_node(
+            &client,
+            &AtspiElement::new(":1.1", "/node", 1),
+        ))
+        .unwrap();
+        assert_eq!(node.children, Field::Present(Vec::new()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_container_at_the_limit_is_still_listed() {
+        let (client, _server, calls) = serve(super::super::HUGE_CHILD_COUNT);
+        let node = zbus::block_on(super::super::read_node(
+            &client,
+            &AtspiElement::new(":1.1", "/node", 1),
+        ))
+        .unwrap();
+        assert!(matches!(node.children, Field::Present(ref children) if children.len() == 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn listing_a_huge_container_asks_for_nothing() {
+        let (client, _server, calls) = serve(1_048_576);
+        let children = zbus::block_on(crate::tree::element::child_list::list_children(
+            &client,
+            &AtspiElement::new(":1.1", "/node", 1),
+        ))
+        .unwrap();
+        assert!(children.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
