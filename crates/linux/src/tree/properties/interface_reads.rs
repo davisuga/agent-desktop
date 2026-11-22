@@ -82,32 +82,26 @@ pub(in crate::tree) async fn read_actions(
     if let Some(skipped) = skipped_without(interfaces, ACTION_INTERFACE) {
         return Ok(skipped);
     }
-    // BELONG PATCH (OSWorld, Ubuntu 22.04): at-spi2-atk 2.38's GetActions handler
-    // aborts the application (bad a(sss) serializer, fixed upstream in dc0dc33).
-    // Count the actions with the NActions property and name each with GetName(i),
-    // never calling GetActions.
-    let reply = call(
-        connection,
-        element,
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        &(ACTION_INTERFACE, "NActions"),
-    )
-    .await;
-    let count = field(deserialize::<zbus::zvariant::OwnedValue>(reply), liveness)?;
-    Ok(match count {
-        Field::Present(value) => match value.downcast_ref::<i32>() {
-            Ok(n) => Field::Present(
-                collect_bounded(
-                    ACTION_NAMES_IN_FLIGHT,
-                    (0..n.clamp(0, 64)).map(|index| action_name(connection, element, index, String::new())),
-                )
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?,
-            ),
-            Err(error) => Field::Failed(error.to_string()),
-        },
+    let reply = call(connection, element, ACTION_INTERFACE, "GetActions", &()).await;
+    let listed = field(
+        deserialize::<Vec<(String, String, String)>>(reply),
+        liveness,
+    )?;
+    Ok(match listed {
+        Field::Present(entries) => Field::Present(
+            collect_bounded(
+                ACTION_NAMES_IN_FLIGHT,
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (name, _, _))| {
+                        action_name(connection, element, index as i32, name)
+                    }),
+            )
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?,
+        ),
         Field::Absent => Field::Absent,
         Field::Failed(detail) => Field::Failed(detail),
     })

@@ -22,25 +22,6 @@ const NULL_PATH: &str = "/org/a11y/atspi/null";
 
 pub(in crate::tree) type Reply = Result<Message, zbus::Error>;
 
-/// BELONG PATCH: containers with more children than this are not listed.
-pub(crate) const HUGE_CHILD_COUNT: i32 = 50_000;
-
-/// BELONG PATCH: true when the object reports more than HUGE_CHILD_COUNT children.
-pub(crate) async fn child_count_is_huge(connection: &Connection, element: &AtspiElement) -> bool {
-    let reply = call(
-        connection,
-        element,
-        PROPERTIES_INTERFACE,
-        "Get",
-        &(ACCESSIBLE_INTERFACE, CHILD_COUNT),
-    )
-    .await;
-    match deserialize::<OwnedValue>(reply) {
-        Ok(value) => value.downcast_ref::<i32>().is_ok_and(|count| count > HUGE_CHILD_COUNT),
-        Err(_) => false,
-    }
-}
-
 pub(in crate::tree) fn deserialize<T>(reply: Reply) -> Result<T, zbus::Error>
 where
     T: for<'de> DynamicDeserialize<'de>,
@@ -238,23 +219,12 @@ pub(crate) async fn read_node_for(
                 ),
             ),
             accessible("GetAttributes", purpose.vocabulary()),
-            // BELONG PATCH (OSWorld): GetChildren on a LibreOffice Calc sheet asks
-            // for all 17 billion cells; the app grows past the machine's memory and
-            // stops answering. Above HUGE_CHILD_COUNT, leave the children unread.
-            async {
-                if !purpose.children() {
-                    return (None, false);
-                }
-                if child_count_is_huge(connection, element).await {
-                    return (None, true);
-                }
-                (Some(call(connection, element, ACCESSIBLE_INTERFACE, "GetChildren", &()).await), false)
-            },
+            accessible("GetChildren", purpose.children()),
         ),
     )
     .await;
     let (properties, role, role_name, state) = first;
-    let (interfaces, attributes, (child_reply, children_huge)) = second;
+    let (interfaces, attributes, child_reply) = second;
     let role = role.map(deserialize::<u32>);
     let liveness = Liveness::of(role.as_ref().and_then(|read| read.as_ref().err()));
     let properties = match properties {
@@ -308,8 +278,6 @@ pub(crate) async fn read_node_for(
         actions: actions?,
         children: match child_reply {
             Some(reply) => read_children(reply, liveness)?,
-            // BELONG PATCH: a huge container reads as a leaf, so the window read stays complete.
-            None if children_huge => Field::Present(Vec::new()),
             None => Field::Failed("field not requested".to_owned()),
         },
     };
